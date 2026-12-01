@@ -1,5 +1,5 @@
 # Core
-fastmcp>=4.2.4
+fastmcp>=4.2.6
 httpx>=0.29.0
 python-dotenv>=1.2.4
 
