@@ -1,26 +1,70 @@
-name: "🔄 Auto-Merge Dependabot"
+name: Bot review
+on: workflow_call
 
-on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
-
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
-  auto-merge:
+  review:
+    if: >-
+      vars.ENABLE_BOT_APPROVALS == 'true' &&
+      github.event_name == 'pull_request' &&
+      github.repository == 'groupthinking/MyXstack' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.user.login == github.actor &&
+      (github.actor == 'dependabot[bot]' || github.actor == 'github-actions[bot]')
     runs-on: ubuntu-latest
-    if: github.actor == 'dependabot[bot]'
+    timeout-minutes: 6
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
     steps:
-      - name: Approve & Merge
-        run: |
-          # Approval fails when the repo setting "Allow GitHub Actions to
-          # create and approve pull requests" is disabled — warn, don't fail.
-          gh pr review "$PR_URL" --approve --body "🤖 Auto-approved dependabot update" \
-            || echo "::warning::GitHub Actions is not permitted to approve pull requests in this repository"
-          gh pr merge "$PR_URL" --auto --squash \
-            || echo "::warning::Could not enable auto-merge (it may be disabled in repository settings or the PR is already mergeable)"
+      # No checkout, artifacts, or third-party actions in this job.
+      - name: Review the tested revision
         env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+          ALLOW_MERGE: ${{ vars.ENABLE_DEPENDABOT_AUTO_MERGE }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          pr="$repo/pulls/$PR_NUMBER"
+          runs="$repo/actions/workflows/python-tests.yml/runs"
+          # The Python workflow may still be running when the Node build finishes.
+          for attempt in {1..24}; do
+            result=$(gh api "$runs?event=pull_request&head_sha=$PR_HEAD" |
+              jq -r --argjson number "$PR_NUMBER" '
+                [.workflow_runs[] | select(.head_sha == env.PR_HEAD and
+                  any(.pull_requests[]; .number == $number))]
+                | max_by(.run_number) | .conclusion // "pending"')
+            if [[ "$result" != pending || "$attempt" == 24 ]]; then break; fi
+            sleep 10
+          done
+          if [[ "$result" != success ]]; then
+            echo "::error::Python tests for this revision have not passed."
+            exit 1
+          fi
+
+          node_id=$(gh api "$pr" | jq -er '
+            select(.state == "open" and .draft == false and
+              .user.login == env.GITHUB_ACTOR and
+              .head.repo.full_name == env.GITHUB_REPOSITORY and
+              .base.ref == env.BASE_BRANCH and .base.sha == env.PR_BASE and
+              .head.sha == env.PR_HEAD) | .node_id')
+          gh api --method POST "$pr/reviews" --silent \
+            -f event=APPROVE -f commit_id="$PR_HEAD" -f body="Automated review after Node and Python checks"
+
+          # Request GitHub auto-merge only. Never fall back to an immediate merge.
+          if [[ "$GITHUB_ACTOR" == 'dependabot[bot]' && "$ALLOW_MERGE" == true ]]; then
+            gh api graphql -f id="$node_id" -f head="$PR_HEAD" -f query='
+              mutation($id: ID!, $head: GitObjectID!) {
+                enablePullRequestAutoMerge(input: {
+                  pullRequestId: $id, expectedHeadOid: $head, mergeMethod: SQUASH
+                }) { pullRequest { number } }
+              }'
+          fi
